@@ -98,7 +98,7 @@ export function getEnvCandidatePaths({
 
   const globalDir =
     env.TELEGRAM_CONNECT_HOME?.trim() ||
-    path.join(os.homedir(), ".config", "antigravity-telegram-connect");
+    path.join(os.homedir(), ".config", "telegram-ai-cli-mcp");
   pushUnique(path.join(globalDir, ".env"));
 
   return candidates;

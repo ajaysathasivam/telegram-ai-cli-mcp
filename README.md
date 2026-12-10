@@ -1,10 +1,10 @@
-# Antigravity Telegram Connect MCP
+# Telegram AI CLI MCP
 
 Zero-dependency Node.js (`>=18`) **MCP server** and **Telegram auto-reply daemon** driven by `.env`, supporting **Antigravity (`agy`)**, **Claude Code (`claude`)**, **OpenAI Codex (`codex`)**, and **custom AI CLIs**.
 
 ## Features
 
-- **`.env`-based configuration**: Layered loading (`process.env` > `.env.local` > `.env` > `~/.config/antigravity-telegram-connect/.env` > `.agents/plugins/telegram-bot/mcp_config.json`).
+- **`.env`-based configuration**: Layered loading (`process.env` > `.env.local` > `.env` > `~/.config/telegram-ai-cli-mcp/.env` > `.agents/plugins/telegram-bot/mcp_config.json`).
 - **Any AI backend (`AI_PROVIDER`)**:
   - `antigravity` (`agy -p --output-format json --sandbox --resume`)
   - `claude` (`claude -p --output-format json --resume`)
@@ -48,7 +48,7 @@ npm run daemon:stop
   "mcpServers": {
     "telegram-bot": {
       "command": "node",
-      "args": ["/abs/path/to/antigravity_telegram_connect_mcp/mcp-server.js"]
+      "args": ["/abs/path/to/telegram-ai-cli-mcp/mcp-server.js"]
     }
   }
 }
@@ -57,7 +57,7 @@ npm run daemon:stop
 ### Claude Code (`.mcp.json` or `claude mcp add`)
 
 ```bash
-claude mcp add telegram-bot -- node /abs/path/to/antigravity_telegram_connect_mcp/mcp-server.js
+claude mcp add telegram-bot -- node /abs/path/to/telegram-ai-cli-mcp/mcp-server.js
 ```
 
 ### Codex (`~/.codex/config.toml`)
@@ -65,7 +65,7 @@ claude mcp add telegram-bot -- node /abs/path/to/antigravity_telegram_connect_mc
 ```toml
 [mcp_servers.telegram-bot]
 command = "node"
-args = ["/abs/path/to/antigravity_telegram_connect_mcp/mcp-server.js"]
+args = ["/abs/path/to/telegram-ai-cli-mcp/mcp-server.js"]
 ```
 
 When configured via `.env`, you do not need to duplicate tokens inside every client's MCP config file.
