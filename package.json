@@ -1,8 +1,8 @@
 {
   "name": "antigravity-telegram-connect-mcp",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
-  "description": "MCP server bridging Antigravity with a Telegram bot for an authorized chat.",
+  "description": "Zero-dependency .env-driven MCP server and auto-reply daemon bridging Telegram with Antigravity, Claude Code, Codex, or custom AI CLIs.",
   "type": "module",
   "main": "mcp-server.js",
   "scripts": {
@@ -10,7 +10,8 @@
     "daemon": "node telegram-daemon.js run",
     "daemon:start": "node telegram-daemon.js start",
     "daemon:stop": "node telegram-daemon.js stop",
-    "daemon:status": "node telegram-daemon.js status"
+    "daemon:status": "node telegram-daemon.js status",
+    "test": "node --test tests/*.test.js"
   },
   "engines": {
     "node": ">=18.0.0"

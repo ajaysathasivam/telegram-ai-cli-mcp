@@ -5,6 +5,11 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  SUPPORTED_PROVIDERS,
+  invokeAi,
+  normalizeProviderName,
+} from "./ai-providers.js";
+import {
   assertConfigured,
   createUpdatePoller,
   loadTelegramConfig,
@@ -13,31 +18,11 @@ import {
   telegramRequest,
 } from "./telegram-client.js";
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const STATE_FILE =
-  process.env.TELEGRAM_STATE_FILE ||
-  path.join(__dirname, ".telegram-daemon-state.json");
-const PID_FILE = path.join(__dirname, ".telegram-daemon.pid");
-const LOG_FILE = path.join(__dirname, "telegram-daemon.log");
-
-const AGY_BIN = process.env.AGY_BIN || "agy";
-const AGY_WORKDIR = process.env.AGY_WORKDIR || __dirname;
-const AGY_MODEL = process.env.AGY_MODEL?.trim() || "";
-const AGY_TIMEOUT_MS = parsePositiveInt(process.env.AGY_TIMEOUT_MS, 300_000);
-const POLL_TIMEOUT_SECONDS = clampInt(
-  parsePositiveInt(process.env.TELEGRAM_POLL_TIMEOUT, 25),
-  1,
-  50
-);
-
-function parsePositiveInt(value, fallback) {
-  const parsed = Number.parseInt(String(value ?? ""), 10);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
-}
-
-function clampInt(value, min, max) {
-  return Math.min(Math.max(value, min), max);
-}
+const initialConfig = loadTelegramConfig({ fallbackToMcpConfig: true });
+const STATE_FILE = initialConfig.daemon.stateFile;
+const PID_FILE = initialConfig.daemon.pidFile;
+const LOG_FILE = initialConfig.daemon.logFile;
+const POLL_TIMEOUT_SECONDS = initialConfig.daemon.pollTimeoutSeconds;
 
 function sleep(ms, signal) {
   return new Promise((resolve) => {
@@ -68,23 +53,39 @@ function log(level, message, botToken = "") {
   }
 }
 
-function loadState(filePath) {
+function sessionKey(provider, workdir) {
+  return `${normalizeProviderName(provider)}:${path.resolve(workdir)}`;
+}
+
+function loadState(filePath, defaultProvider, defaultWorkdir) {
   try {
     const raw = fs.readFileSync(filePath, "utf8");
     const parsed = JSON.parse(raw);
+    const sessions =
+      parsed?.sessions && typeof parsed.sessions === "object"
+        ? { ...parsed.sessions }
+        : {};
+
+    // Migrate legacy single conversationId into the new per-provider/workdir map.
+    if (
+      typeof parsed?.conversationId === "string" &&
+      parsed.conversationId.trim()
+    ) {
+      const legacyKey = sessionKey(defaultProvider, defaultWorkdir);
+      if (!sessions[legacyKey]) {
+        sessions[legacyKey] = parsed.conversationId.trim();
+      }
+    }
+
     return {
       nextOffset:
         Number.isInteger(parsed?.nextOffset) && parsed.nextOffset > 0
           ? parsed.nextOffset
           : 0,
-      conversationId:
-        typeof parsed?.conversationId === "string" &&
-        parsed.conversationId.trim()
-          ? parsed.conversationId.trim()
-          : null,
+      sessions,
     };
   } catch {
-    return { nextOffset: 0, conversationId: null };
+    return { nextOffset: 0, sessions: {} };
   }
 }
 
@@ -132,10 +133,7 @@ function releasePidFile(pidPath) {
   }
 }
 
-/**
- * Periodically sends Telegram's `typing` chat action until stopped.
- */
-function startTypingIndicator(config, signal) {
+function startTypingIndicator(config, chatId, signal) {
   let stopped = false;
 
   const sendTyping = () => {
@@ -143,7 +141,7 @@ function startTypingIndicator(config, signal) {
     void telegramRequest(
       config,
       "sendChatAction",
-      { chat_id: config.authorizedChatId, action: "typing" },
+      { chat_id: chatId, action: "typing" },
       signal
     ).catch(() => {});
   };
@@ -157,171 +155,195 @@ function startTypingIndicator(config, signal) {
   };
 }
 
-/**
- * Parses the JSON response emitted by `agy -p --output-format json`.
- */
-function parseAgyJsonOutput(stdout) {
-  const trimmed = stdout.trim();
-  if (!trimmed) {
-    throw new Error("Antigravity CLI returned empty output.");
-  }
-
-  try {
-    return JSON.parse(trimmed);
-  } catch {
-    // Fallback: look for the last JSON object line if extra log lines exist.
-    const lines = trimmed.split(/\r?\n/).reverse();
-    for (const line of lines) {
-      const candidate = line.trim();
-      if (candidate.startsWith("{") && candidate.endsWith("}")) {
-        return JSON.parse(candidate);
-      }
-    }
-    throw new Error("Failed to parse JSON output from Antigravity CLI.");
-  }
-}
-
-/**
- * Invokes `agy -p` in sandboxed mode and returns `{ conversationId, response }`.
- */
-function invokeAgy({ prompt, conversationId = null, signal = undefined }) {
-  const args = ["-p", prompt, "--output-format", "json", "--sandbox"];
-  if (conversationId) {
-    args.push("--resume", conversationId);
-  }
-  if (AGY_MODEL) {
-    args.push("--model", AGY_MODEL);
-  }
-
-  return new Promise((resolve, reject) => {
-    const child = spawn(AGY_BIN, args, {
-      cwd: AGY_WORKDIR,
-      stdio: ["ignore", "pipe", "pipe"],
-      env: process.env,
-    });
-
-    let stdout = "";
-    let stderr = "";
-    let settled = false;
-
-    const finishError = (err) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timeoutTimer);
-      signal?.removeEventListener("abort", onAbort);
-      reject(err);
-    };
-
-    const onAbort = () => {
-      child.kill("SIGTERM");
-      finishError(new Error("Antigravity request aborted."));
-    };
-
-    if (signal?.aborted) {
-      onAbort();
-      return;
-    }
-    signal?.addEventListener("abort", onAbort, { once: true });
-
-    const timeoutTimer = setTimeout(() => {
-      child.kill("SIGTERM");
-      setTimeout(() => child.kill("SIGKILL"), 3000).unref();
-      finishError(
-        new Error(`Antigravity CLI timed out after ${AGY_TIMEOUT_MS / 1000}s.`)
-      );
-    }, AGY_TIMEOUT_MS);
-
-    child.stdout.on("data", (chunk) => {
-      stdout += chunk.toString();
-    });
-    child.stderr.on("data", (chunk) => {
-      stderr += chunk.toString();
-    });
-
-    child.on("error", (err) => {
-      finishError(new Error(`Failed to launch ${AGY_BIN}: ${err.message}`));
-    });
-
-    child.on("close", (code) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timeoutTimer);
-      signal?.removeEventListener("abort", onAbort);
-
-      if (code !== 0) {
-        const detail = (stderr || stdout).trim().slice(0, 500);
-        reject(
-          new Error(
-            `Antigravity CLI exited with code ${code}${detail ? `: ${detail}` : ""}`
-          )
-        );
-        return;
-      }
-
-      try {
-        const data = parseAgyJsonOutput(stdout);
-        resolve({
-          conversationId: data.conversation_id || conversationId,
-          status: data.status || "UNKNOWN",
-          response: typeof data.response === "string" ? data.response.trim() : "",
-        });
-      } catch (parseErr) {
-        reject(parseErr);
-      }
-    });
-  });
-}
-
 function buildBridgePrompt(userText, isNewConversation) {
   if (!isNewConversation) {
     return userText;
   }
   return [
     "[Telegram Auto-Reply Bridge] Respond directly with your answer in text.",
-    "Do not call telegram-bot tools (get_updates, ask_user, send_message) because your response is automatically sent back to Telegram.",
+    "Do not call telegram-bot MCP tools (get_updates, ask_user, wait_for_instruction, send_message) because your response is automatically sent back to Telegram.",
     "Format replies cleanly for Telegram mobile reading: keep paragraphs concise, avoid wide Markdown tables, and use fenced code blocks (```lang) for code snippets.",
     "",
     userText,
   ].join("\n");
 }
 
-async function handleCommand({ config, state, text, signal }) {
-  const cmd = text.trim().split(/\s+/)[0].toLowerCase();
+function resolveBinForProvider(config, provider) {
+  const normalized = normalizeProviderName(provider);
+  if (normalized === normalizeProviderName(config.ai.provider) && config.ai.bin) {
+    return config.ai.bin;
+  }
+  return "";
+}
+
+async function handleCommand({ config, runtime, state, msg, text, signal }) {
+  const parts = text.trim().split(/\s+/);
+  const cmd = parts[0].toLowerCase().replace(/@.+$/, "");
+  const arg = text.trim().slice(parts[0].length).trim();
+  const chatId = msg.chat_id || config.authorizedChatId;
+  const activeKey = sessionKey(runtime.provider, runtime.workdir);
 
   switch (cmd) {
     case "/new":
     case "/reset": {
-      state.conversationId = null;
+      delete state.sessions[activeKey];
       saveState(STATE_FILE, state);
       await sendTelegramMessage(
         config,
-        "Started a new Antigravity conversation.",
-        { signal }
+        `Started a new ${runtime.provider} conversation in ${runtime.workdir}.`,
+        { chatId, signal }
+      );
+      return true;
+    }
+
+    case "/stop":
+    case "/cancel": {
+      if (!runtime.activeTask) {
+        await sendTelegramMessage(config, "No AI task is currently running.", {
+          chatId,
+          signal,
+        });
+        return true;
+      }
+      runtime.activeTask.cancelledByUser = true;
+      runtime.activeTask.controller.abort();
+      await sendTelegramMessage(
+        config,
+        `Stopping active ${runtime.activeTask.provider} task...`,
+        { chatId, signal }
+      );
+      return true;
+    }
+
+    case "/provider": {
+      if (!arg) {
+        await sendTelegramMessage(
+          config,
+          [
+            `Active provider: ${runtime.provider}`,
+            `Supported: ${SUPPORTED_PROVIDERS.join(", ")}`,
+            "Usage: /provider <name>",
+          ].join("\n"),
+          { chatId, signal }
+        );
+        return true;
+      }
+
+      const nextProvider = normalizeProviderName(arg);
+      if (!SUPPORTED_PROVIDERS.includes(nextProvider)) {
+        await sendTelegramMessage(
+          config,
+          `Unknown provider '${arg}'. Choose one of: ${SUPPORTED_PROVIDERS.join(", ")}`,
+          { chatId, signal }
+        );
+        return true;
+      }
+
+      runtime.provider = nextProvider;
+      runtime.bin = resolveBinForProvider(config, nextProvider);
+      const nextSession = state.sessions[sessionKey(runtime.provider, runtime.workdir)];
+      await sendTelegramMessage(
+        config,
+        `Switched AI provider to ${runtime.provider} (session: ${nextSession || "fresh"}).`,
+        { chatId, signal }
+      );
+      return true;
+    }
+
+    case "/model": {
+      if (!arg) {
+        await sendTelegramMessage(
+          config,
+          `Active model: ${runtime.model || "(CLI default)"}\nUsage: /model <name> or /model default`,
+          { chatId, signal }
+        );
+        return true;
+      }
+
+      runtime.model =
+        arg.toLowerCase() === "default" || arg.toLowerCase() === "clear"
+          ? ""
+          : arg;
+      await sendTelegramMessage(
+        config,
+        `Active model set to: ${runtime.model || "(CLI default)"}`,
+        { chatId, signal }
+      );
+      return true;
+    }
+
+    case "/workspace":
+    case "/cd": {
+      const workspaceEntries = Object.entries(config.workspaces || {});
+      if (!arg) {
+        const list =
+          workspaceEntries.length > 0
+            ? workspaceEntries.map(([name, dir]) => `• ${name}: ${dir}`).join("\n")
+            : "(none configured in WORKSPACES)";
+        await sendTelegramMessage(
+          config,
+          [
+            `Current workdir: ${runtime.workdir}`,
+            "",
+            "Configured workspaces:",
+            list,
+            "",
+            "Usage: /workspace <name-or-path>",
+          ].join("\n"),
+          { chatId, signal }
+        );
+        return true;
+      }
+
+      const targetDir = config.workspaces?.[arg] || path.resolve(runtime.workdir, arg);
+      if (!fs.existsSync(targetDir) || !fs.statSync(targetDir).isDirectory()) {
+        await sendTelegramMessage(
+          config,
+          `Directory not found: ${targetDir}`,
+          { chatId, signal }
+        );
+        return true;
+      }
+
+      runtime.workdir = targetDir;
+      const nextSession = state.sessions[sessionKey(runtime.provider, runtime.workdir)];
+      await sendTelegramMessage(
+        config,
+        `Working directory set to: ${runtime.workdir}\nSession (${runtime.provider}): ${nextSession || "fresh"}`,
+        { chatId, signal }
       );
       return true;
     }
 
     case "/status": {
+      const currentSession = state.sessions[activeKey] || "(none — next message starts fresh)";
       const lines = [
-        "Telegram Auto-Reply Daemon: active",
-        `Working dir: ${AGY_WORKDIR}`,
-        "Mode: --sandbox",
-        `Conversation ID: ${state.conversationId || "(none — next message starts fresh)"}`,
+        "Telegram AI Bridge Daemon: active",
+        `Provider: ${runtime.provider}${runtime.bin ? ` (${runtime.bin})` : ""}`,
+        `Model: ${runtime.model || "(CLI default)"}`,
+        `Sandbox mode: ${runtime.sandboxMode}`,
+        `Working dir: ${runtime.workdir}`,
+        `Session ID: ${currentSession}`,
+        `Running task: ${runtime.activeTask ? `${runtime.activeTask.provider} (msg ${runtime.activeTask.messageId})` : "idle"}`,
       ];
-      await sendTelegramMessage(config, lines.join("\n"), { signal });
+      await sendTelegramMessage(config, lines.join("\n"), { chatId, signal });
       return true;
     }
 
     case "/help": {
       const helpText = [
         "Available commands:",
-        "/new or /reset — Start a fresh Antigravity conversation",
-        "/status — Show current daemon and conversation status",
+        "/new or /reset — Start a fresh conversation for the active provider & workspace",
+        "/provider [name] — View or switch AI provider (antigravity, claude, codex, custom)",
+        "/model [name|default] — View or switch model override",
+        "/workspace [name|path] — View or switch working directory (/cd alias)",
+        "/stop or /cancel — Abort the currently running AI task",
+        "/status — Show daemon, provider, workspace, and session status",
         "/help — Show this help message",
         "",
-        "Any other message is sent to Antigravity (sandboxed) and replied to automatically.",
+        "Any other message is sent to the active AI CLI and replied to automatically.",
       ].join("\n");
-      await sendTelegramMessage(config, helpText, { signal });
+      await sendTelegramMessage(config, helpText, { chatId, signal });
       return true;
     }
 
@@ -330,9 +352,114 @@ async function handleCommand({ config, state, text, signal }) {
   }
 }
 
-async function handleIncomingMessage({ config, state, msg, signal }) {
+async function runPromptTask({
+  config,
+  runtime,
+  state,
+  msg,
+  text,
+  taskController,
+  shutdownSignal,
+}) {
+  const chatId = msg.chat_id || config.authorizedChatId;
+  const provider = runtime.provider;
+  const workdir = runtime.workdir;
+  const key = sessionKey(provider, workdir);
+  const existingSessionId = state.sessions[key] || null;
+  const isNew = !existingSessionId;
+
+  const stopTyping = startTypingIndicator(config, chatId, taskController.signal);
+  try {
+    let result;
+    try {
+      result = await invokeAi({
+        provider,
+        bin: runtime.bin,
+        model: runtime.model,
+        workdir,
+        timeoutMs: runtime.timeoutMs,
+        sandboxMode: runtime.sandboxMode,
+        extraArgs: runtime.extraArgs,
+        customCmd: runtime.customCmd,
+        prompt: buildBridgePrompt(text, isNew),
+        sessionId: existingSessionId,
+        signal: taskController.signal,
+      });
+    } catch (error) {
+      if (!existingSessionId || taskController.signal.aborted || shutdownSignal.aborted) {
+        throw error;
+      }
+      log(
+        "WARN",
+        `Resume failed for ${provider} (${error.message}); starting a fresh session.`,
+        config.botToken
+      );
+      delete state.sessions[key];
+      saveState(STATE_FILE, state);
+      result = await invokeAi({
+        provider,
+        bin: runtime.bin,
+        model: runtime.model,
+        workdir,
+        timeoutMs: runtime.timeoutMs,
+        sandboxMode: runtime.sandboxMode,
+        extraArgs: runtime.extraArgs,
+        customCmd: runtime.customCmd,
+        prompt: buildBridgePrompt(text, true),
+        sessionId: null,
+        signal: taskController.signal,
+      });
+    }
+
+    if (result.sessionId) {
+      state.sessions[key] = result.sessionId;
+      saveState(STATE_FILE, state);
+    }
+
+    const replyText =
+      result.response ||
+      `${provider} finished with status ${result.status} and no text output.`;
+    await sendTelegramMessage(config, replyText, {
+      chatId,
+      formatMarkdown: true,
+      signal: shutdownSignal,
+    });
+    log(
+      "INFO",
+      `Replied to message ${msg.message_id} via ${provider} (session ${state.sessions[key] || "none"}).`,
+      config.botToken
+    );
+  } catch (error) {
+    if (shutdownSignal.aborted) return;
+    if (error?.isAborted && runtime.activeTask?.cancelledByUser) {
+      await sendTelegramMessage(config, `Stopped ${provider} task.`, {
+        chatId,
+        signal: shutdownSignal,
+      }).catch(() => {});
+      return;
+    }
+    const safeErr = redactToken(error.message || String(error), config.botToken);
+    log(
+      "ERROR",
+      `Failed handling message ${msg.message_id}: ${safeErr}`,
+      config.botToken
+    );
+    await sendTelegramMessage(config, `Error generating reply: ${safeErr}`, {
+      chatId,
+      signal: shutdownSignal,
+    }).catch(() => {});
+  } finally {
+    stopTyping();
+    if (runtime.activeTask?.controller === taskController) {
+      runtime.activeTask = null;
+    }
+  }
+}
+
+async function handleIncomingMessage({ config, runtime, state, msg, shutdownSignal }) {
   const text = (msg.text || "").trim();
   if (!text) return;
+  const chatId = msg.chat_id || config.authorizedChatId;
 
   log(
     "INFO",
@@ -341,69 +468,49 @@ async function handleIncomingMessage({ config, state, msg, signal }) {
   );
 
   if (text.startsWith("/")) {
-    const handled = await handleCommand({ config, state, text, signal });
+    const handled = await handleCommand({
+      config,
+      runtime,
+      state,
+      msg,
+      text,
+      signal: shutdownSignal,
+    });
     if (handled) return;
   }
 
-  const stopTyping = startTypingIndicator(config, signal);
-  try {
-    let result;
-    const isNew = !state.conversationId;
-
-    try {
-      result = await invokeAgy({
-        prompt: buildBridgePrompt(text, isNew),
-        conversationId: state.conversationId,
-        signal,
-      });
-    } catch (error) {
-      if (!state.conversationId || signal?.aborted) {
-        throw error;
-      }
-      // Retry once as a fresh conversation if resuming the previous one failed.
-      log(
-        "WARN",
-        `Resume failed (${error.message}); starting a fresh conversation.`,
-        config.botToken
-      );
-      state.conversationId = null;
-      saveState(STATE_FILE, state);
-      result = await invokeAgy({
-        prompt: buildBridgePrompt(text, true),
-        conversationId: null,
-        signal,
-      });
-    }
-
-    if (result.conversationId) {
-      state.conversationId = result.conversationId;
-      saveState(STATE_FILE, state);
-    }
-
-    const replyText =
-      result.response ||
-      `Antigravity finished with status ${result.status} and no text output.`;
-    await sendTelegramMessage(config, replyText, {
-      formatMarkdown: true,
-      signal,
-    });
-    log(
-      "INFO",
-      `Replied to message ${msg.message_id} (conversation ${state.conversationId || "none"}).`,
-      config.botToken
-    );
-  } catch (error) {
-    if (signal?.aborted) return;
-    const safeErr = redactToken(error.message || String(error), config.botToken);
-    log("ERROR", `Failed handling message ${msg.message_id}: ${safeErr}`, config.botToken);
+  if (runtime.activeTask) {
     await sendTelegramMessage(
       config,
-      `Error generating reply: ${safeErr}`,
-      { signal }
+      `Busy running ${runtime.activeTask.provider} (message ${runtime.activeTask.messageId}). Send /stop to cancel it first.`,
+      { chatId, signal: shutdownSignal }
     ).catch(() => {});
-  } finally {
-    stopTyping();
+    return;
   }
+
+  const taskController = new AbortController();
+  const onShutdown = () => taskController.abort();
+  shutdownSignal.addEventListener("abort", onShutdown, { once: true });
+
+  runtime.activeTask = {
+    controller: taskController,
+    provider: runtime.provider,
+    workdir: runtime.workdir,
+    messageId: msg.message_id,
+    cancelledByUser: false,
+  };
+
+  void runPromptTask({
+    config,
+    runtime,
+    state,
+    msg,
+    text,
+    taskController,
+    shutdownSignal,
+  }).finally(() => {
+    shutdownSignal.removeEventListener("abort", onShutdown);
+  });
 }
 
 async function runDaemon() {
@@ -411,7 +518,19 @@ async function runDaemon() {
   assertConfigured(config);
   acquirePidFile(PID_FILE);
 
-  const state = loadState(STATE_FILE);
+  const runtime = {
+    provider: normalizeProviderName(config.ai.provider),
+    bin: config.ai.bin,
+    model: config.ai.model,
+    workdir: config.ai.workdir,
+    timeoutMs: config.ai.timeoutMs,
+    sandboxMode: config.ai.sandboxMode,
+    extraArgs: config.ai.extraArgs,
+    customCmd: config.ai.customCmd,
+    activeTask: null,
+  };
+
+  const state = loadState(STATE_FILE, runtime.provider, runtime.workdir);
   const poller = createUpdatePoller(config, state.nextOffset);
   const controller = new AbortController();
 
@@ -426,7 +545,7 @@ async function runDaemon() {
   const me = await telegramRequest(config, "getMe", undefined, controller.signal);
   log(
     "INFO",
-    `Polling started for @${me.username} (chat ${config.authorizedChatId}, workdir ${AGY_WORKDIR}).`,
+    `Polling started for @${me.username} (provider ${runtime.provider}, chat ${config.authorizedChatIds.join(",")}, workdir ${runtime.workdir}).`,
     config.botToken
   );
 
@@ -452,9 +571,10 @@ async function runDaemon() {
         if (controller.signal.aborted) break;
         await handleIncomingMessage({
           config,
+          runtime,
           state,
           msg,
-          signal: controller.signal,
+          shutdownSignal: controller.signal,
         });
       }
     } catch (error) {
@@ -485,7 +605,7 @@ function startBackground() {
 
   const logFd = fs.openSync(LOG_FILE, "a");
   const child = spawn(process.execPath, [fileURLToPath(import.meta.url), "run"], {
-    cwd: AGY_WORKDIR,
+    cwd: config.ai.workdir,
     detached: true,
     stdio: ["ignore", logFd, logFd],
     env: process.env,
@@ -494,6 +614,7 @@ function startBackground() {
   fs.closeSync(logFd);
 
   console.log(`Started Telegram background daemon (PID ${child.pid}).`);
+  console.log(`Provider: ${config.ai.provider} | Workdir: ${config.ai.workdir}`);
   console.log(`Logs: ${LOG_FILE}`);
 }
 
@@ -514,14 +635,18 @@ function stopBackground() {
 }
 
 function showStatus() {
+  const config = loadTelegramConfig({ fallbackToMcpConfig: true });
   const pid = readPid(PID_FILE);
-  const state = loadState(STATE_FILE);
+  const state = loadState(STATE_FILE, config.ai.provider, config.ai.workdir);
+  const key = sessionKey(config.ai.provider, config.ai.workdir);
+
   if (pid && isProcessAlive(pid)) {
     console.log(`Telegram daemon is running (PID ${pid}).`);
   } else {
     console.log("Telegram daemon is stopped.");
   }
-  console.log(`Conversation ID: ${state.conversationId || "(none)"}`);
+  console.log(`Provider: ${config.ai.provider} | Workdir: ${config.ai.workdir}`);
+  console.log(`Session ID (${key}): ${state.sessions[key] || "(none)"}`);
   console.log(`Next Telegram offset: ${state.nextOffset}`);
   console.log(`Log file: ${LOG_FILE}`);
 }

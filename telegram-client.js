@@ -1,44 +1,26 @@
-import fs from "node:fs";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { loadAppConfig } from "./config.js";
 
 const TELEGRAM_API_BASE = "https://api.telegram.org";
 const MAX_MESSAGE_LENGTH = 4096;
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const DEFAULT_MCP_CONFIG_PATH = path.join(
-  __dirname,
-  ".agents",
-  "plugins",
-  "telegram-bot",
-  "mcp_config.json"
-);
-
 /**
- * Loads Telegram bot credentials from environment variables, optionally falling
- * back to `.agents/plugins/telegram-bot/mcp_config.json` when requested.
+ * Loads Telegram bot credentials from `.env` files, environment variables, and
+ * optionally `.agents/plugins/telegram-bot/mcp_config.json`.
  */
-export function loadTelegramConfig({ fallbackToMcpConfig = false } = {}) {
-  let botToken = process.env.TELEGRAM_BOT_TOKEN?.trim() || "";
-  let authorizedChatId = process.env.AUTHORIZED_CHAT_ID?.trim() || "";
-
-  if (fallbackToMcpConfig && (!botToken || !authorizedChatId)) {
-    try {
-      const raw = fs.readFileSync(DEFAULT_MCP_CONFIG_PATH, "utf8");
-      const parsed = JSON.parse(raw);
-      const env = parsed?.mcpServers?.["telegram-bot"]?.env;
-      if (!botToken && typeof env?.TELEGRAM_BOT_TOKEN === "string") {
-        botToken = env.TELEGRAM_BOT_TOKEN.trim();
-      }
-      if (!authorizedChatId && typeof env?.AUTHORIZED_CHAT_ID === "string") {
-        authorizedChatId = env.AUTHORIZED_CHAT_ID.trim();
-      }
-    } catch {
-      // Ignore missing or unreadable fallback config; assertConfigured reports missing values.
-    }
-  }
-
-  return { botToken, authorizedChatId };
+export function loadTelegramConfig({
+  fallbackToMcpConfig = true,
+  applyEnvToProcess = true,
+} = {}) {
+  const cfg = loadAppConfig({ fallbackToMcpConfig, applyEnvToProcess });
+  return {
+    botToken: cfg.botToken,
+    authorizedChatId: cfg.authorizedChatId,
+    authorizedChatIds: cfg.authorizedChatIds,
+    ai: cfg.ai,
+    workspaces: cfg.workspaces,
+    daemon: cfg.daemon,
+    loadedEnvFiles: cfg.loadedEnvFiles,
+  };
 }
 
 /**
@@ -102,9 +84,12 @@ export async function telegramRequest(
 
   if (!response.ok || !data?.ok) {
     const desc = data?.description || `HTTP ${response.status}`;
-    throw new Error(
+    const err = new Error(
       `Telegram API error (${method}): ${redactToken(desc, config.botToken)}`
     );
+    err.status = response.status;
+    err.isConflict = response.status === 409;
+    throw err;
   }
 
   return data.result;
@@ -388,12 +373,14 @@ export async function sendTelegramMessage(
   config,
   text,
   {
+    chatId = undefined,
     parseMode = undefined,
     formatMarkdown = false,
     disableNotification = undefined,
     signal = undefined,
   } = {}
 ) {
+  const targetChatId = String(chatId || config.authorizedChatId || "");
   const entries = formatMarkdown
     ? splitMarkdownForTelegram(text).map((mdChunk) => {
         const html = markdownToTelegramHtml(mdChunk);
@@ -413,7 +400,7 @@ export async function sendTelegramMessage(
 
   for (const entry of entries) {
     const payload = {
-      chat_id: config.authorizedChatId,
+      chat_id: targetChatId,
       text: entry.text,
     };
     if (entry.parseMode) payload.parse_mode = entry.parseMode;
@@ -435,7 +422,7 @@ export async function sendTelegramMessage(
 
       for (const plainChunk of splitMessage(entry.fallbackPlain)) {
         const fallbackPayload = {
-          chat_id: config.authorizedChatId,
+          chat_id: targetChatId,
           text: plainChunk,
         };
         if (typeof disableNotification === "boolean") {
@@ -454,7 +441,7 @@ export async function sendTelegramMessage(
 
   return {
     sent: true,
-    chat_id: config.authorizedChatId,
+    chat_id: targetChatId,
     message_ids: sentIds,
     parts: sentIds.length,
   };
@@ -517,10 +504,17 @@ export function createUpdatePoller(config, initialOffset = 0) {
         );
       }
 
+      const allowedIds = new Set(
+        Array.isArray(config.authorizedChatIds) && config.authorizedChatIds.length > 0
+          ? config.authorizedChatIds.map(String)
+          : config.authorizedChatId
+            ? [String(config.authorizedChatId)]
+            : []
+      );
       const messages = [];
       for (const update of updates) {
         const formatted = formatUpdateMessage(update);
-        if (formatted && formatted.chat_id === config.authorizedChatId) {
+        if (formatted && allowedIds.has(formatted.chat_id)) {
           messages.push(formatted);
         }
       }

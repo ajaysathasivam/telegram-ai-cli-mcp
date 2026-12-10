@@ -1,4 +1,8 @@
+.env
+.env.local
+.env.*.local
 .agents/plugins/telegram-bot/mcp_config.json
 .telegram-daemon-state.json
 .telegram-daemon.pid
 telegram-daemon.log
+node_modules/
