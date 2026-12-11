@@ -10,6 +10,10 @@ import {
   normalizeProviderName,
 } from "./ai-providers.js";
 import {
+  evaluatePermission,
+  normalizePermissionMode,
+} from "./permission-policy.js";
+import {
   answerCallbackQuery,
   assertConfigured,
   createUpdatePoller,
@@ -90,9 +94,10 @@ function loadState(filePath, defaultProvider, defaultWorkdir) {
           : 0,
       sessions,
       workspacePermissions,
+      commandMode: normalizePermissionMode(parsed?.commandMode || "ask"),
     };
   } catch {
-    return { nextOffset: 0, sessions: {}, workspacePermissions: {} };
+    return { nextOffset: 0, sessions: {}, workspacePermissions: {}, commandMode: "ask" };
   }
 }
 
@@ -194,6 +199,7 @@ async function handleCommand({ config, runtime, state, msg, text, signal }) {
     case "/new":
     case "/reset": {
       delete state.sessions[activeKey];
+      runtime.conversationAllowed = false;
       saveState(STATE_FILE, state);
       await sendTelegramMessage(
         config,
@@ -332,6 +338,39 @@ async function handleCommand({ config, runtime, state, msg, text, signal }) {
       return true;
     }
 
+    case "/mode": {
+      if (!arg) {
+        const current = state.commandMode || "ask";
+        await sendTelegramMessage(
+          config,
+          `Current permission mode: ${current}${runtime.conversationAllowed ? " (allowed this conversation)" : ""}\n\nChoose a mode:`,
+          {
+            chatId,
+            signal,
+            replyMarkup: {
+              inline_keyboard: [
+                [
+                  { text: "Full Control (Guarded)", callback_data: "cmd_mode:full" },
+                  { text: "Ask Me", callback_data: "cmd_mode:ask" },
+                ],
+                [{ text: "Allow This Conversation", callback_data: "cmd_mode:conversation" }],
+              ],
+            },
+          }
+        );
+        return true;
+      }
+      const nextMode = normalizePermissionMode(arg);
+      state.commandMode = nextMode;
+      runtime.conversationAllowed = nextMode === "conversation";
+      saveState(STATE_FILE, state);
+      await sendTelegramMessage(config, `Permission mode set to: ${nextMode}`, {
+        chatId,
+        signal,
+      });
+      return true;
+    }
+
     case "/status": {
       const currentSession = state.sessions[activeKey] || "(none — next message starts fresh)";
       const lines = [
@@ -339,6 +378,7 @@ async function handleCommand({ config, runtime, state, msg, text, signal }) {
         `Provider: ${runtime.provider}${runtime.bin ? ` (${runtime.bin})` : ""}`,
         `Model: ${runtime.model || "(CLI default)"}`,
         `Sandbox mode: ${runtime.sandboxMode}`,
+        `Permission mode: ${state.commandMode || "ask"}${runtime.conversationAllowed ? " (allowed this conversation)" : ""}`,
         `Working dir: ${runtime.workdir}`,
         `Session ID: ${currentSession}`,
         `Running task: ${runtime.activeTask ? `${runtime.activeTask.provider} (msg ${runtime.activeTask.messageId})` : "idle"}`,
@@ -354,6 +394,7 @@ async function handleCommand({ config, runtime, state, msg, text, signal }) {
         "/provider [name] — View or switch AI provider (antigravity, claude, codex, custom)",
         "/model [name|default] — View or switch model override",
         "/workspace [name|path] — View or switch working directory (/cd alias)",
+        "/mode [full|ask|conversation] — Set command permission mode",
         "/stop or /cancel — Abort the currently running AI task",
         "/status — Show daemon, provider, workspace, and session status",
         "/help — Show this help message",
@@ -414,7 +455,15 @@ async function requestWorkspacePermission({
   );
 }
 
-function startPromptTask({ config, runtime, state, msg, text, shutdownSignal }) {
+function startPromptTask({
+  config,
+  runtime,
+  state,
+  msg,
+  text,
+  autoApprove = false,
+  shutdownSignal,
+}) {
   const taskController = new AbortController();
   const onShutdown = () => taskController.abort();
   shutdownSignal.addEventListener("abort", onShutdown, { once: true });
@@ -433,6 +482,7 @@ function startPromptTask({ config, runtime, state, msg, text, shutdownSignal }) 
     state,
     msg,
     text,
+    autoApprove,
     taskController,
     shutdownSignal,
   }).finally(() => {
@@ -442,6 +492,80 @@ function startPromptTask({ config, runtime, state, msg, text, shutdownSignal }) 
 
 async function handleCallbackQuery({ config, runtime, state, msg, shutdownSignal }) {
   const chatId = msg.chat_id || config.authorizedChatId;
+  const modeMatch = /^cmd_mode:(full|ask|conversation)$/.exec(msg.data || "");
+  if (modeMatch) {
+    const nextMode = modeMatch[1];
+    state.commandMode = nextMode;
+    runtime.conversationAllowed = nextMode === "conversation";
+    saveState(STATE_FILE, state);
+    await answerCallbackQuery(config, msg.callback_query_id, {
+      text: `Mode: ${nextMode}`,
+      signal: shutdownSignal,
+    }).catch(() => {});
+    await sendTelegramMessage(config, `Permission mode set to: ${nextMode}`, {
+      chatId,
+      signal: shutdownSignal,
+    }).catch(() => {});
+    return;
+  }
+
+  const cmdMatch = /^cmd_perm:([^:]+):(once|conv|deny)$/.exec(msg.data || "");
+  if (cmdMatch) {
+    const [, id, action] = cmdMatch;
+    const pending = runtime.pendingPermissions.get(id);
+    runtime.pendingPermissions.delete(id);
+
+    if (!pending) {
+      await answerCallbackQuery(config, msg.callback_query_id, {
+        text: "This permission request has expired.",
+        signal: shutdownSignal,
+      }).catch(() => {});
+      return;
+    }
+
+    if (action === "deny") {
+      await answerCallbackQuery(config, msg.callback_query_id, {
+        text: "Denied",
+        signal: shutdownSignal,
+      }).catch(() => {});
+      await sendTelegramMessage(config, "Command execution denied.", {
+        chatId,
+        signal: shutdownSignal,
+      }).catch(() => {});
+      return;
+    }
+
+    if (action === "conv") {
+      runtime.conversationAllowed = true;
+    }
+
+    const label = action === "conv" ? "Allowed for this conversation" : "Allowed once";
+    await answerCallbackQuery(config, msg.callback_query_id, {
+      text: label,
+      signal: shutdownSignal,
+    }).catch(() => {});
+
+    if (runtime.activeTask) {
+      await sendTelegramMessage(
+        config,
+        `Busy running ${runtime.activeTask.provider} (message ${runtime.activeTask.messageId}). Send /stop to cancel it first.`,
+        { chatId, signal: shutdownSignal }
+      ).catch(() => {});
+      return;
+    }
+
+    startPromptTask({
+      config,
+      runtime,
+      state,
+      msg: pending.msg,
+      text: pending.text,
+      autoApprove: true,
+      shutdownSignal,
+    });
+    return;
+  }
+
   const match = /^ws_perm:([^:]+):(rw|ro|cancel)$/.exec(msg.data || "");
   if (!match) {
     await answerCallbackQuery(config, msg.callback_query_id, {
@@ -513,6 +637,7 @@ async function runPromptTask({
   state,
   msg,
   text,
+  autoApprove = false,
   taskController,
   shutdownSignal,
 }) {
@@ -534,6 +659,7 @@ async function runPromptTask({
         workdir,
         timeoutMs: runtime.timeoutMs,
         sandboxMode: getEffectiveSandboxMode(runtime, state, workdir),
+        autoApprove,
         extraArgs: runtime.extraArgs,
         customCmd: runtime.customCmd,
         prompt: buildBridgePrompt(text, isNew),
@@ -558,6 +684,7 @@ async function runPromptTask({
         workdir,
         timeoutMs: runtime.timeoutMs,
         sandboxMode: getEffectiveSandboxMode(runtime, state, workdir),
+        autoApprove,
         extraArgs: runtime.extraArgs,
         customCmd: runtime.customCmd,
         prompt: buildBridgePrompt(text, true),
@@ -660,7 +787,85 @@ async function handleIncomingMessage({ config, runtime, state, msg, shutdownSign
     return;
   }
 
-  startPromptTask({ config, runtime, state, msg, text, shutdownSignal });
+  const perm = evaluatePermission({
+    mode: state.commandMode || "ask",
+    conversationAllowed: runtime.conversationAllowed,
+    prompt: text,
+  });
+
+  if (perm.action === "ask_dangerous" || perm.action === "ask") {
+    const stopTyping = startTypingIndicator(config, chatId, shutdownSignal);
+    let proposed = text;
+    try {
+      const previewResult = await invokeAi({
+        provider: runtime.provider,
+        bin: runtime.bin,
+        model: runtime.model,
+        workdir: runtime.workdir,
+        timeoutMs: runtime.timeoutMs,
+        sandboxMode: "default",
+        autoApprove: false,
+        extraArgs: runtime.extraArgs,
+        customCmd: runtime.customCmd,
+        prompt: `Propose the exact shell command(s) you would run for this request, without executing them. Reply concisely with the command(s) only.\n\nRequest: ${text}`,
+        sessionId: null,
+        signal: shutdownSignal,
+      });
+      if (previewResult?.response?.trim()) {
+        proposed = previewResult.response.trim();
+      }
+    } catch {
+      // Fall back to showing the user's request if preview fails.
+    } finally {
+      stopTyping();
+    }
+
+    const postCheck = evaluatePermission({
+      mode: state.commandMode || "ask",
+      conversationAllowed: runtime.conversationAllowed,
+      prompt: `${text}\n${proposed}`,
+    });
+
+    const id = String(++runtime.permissionSeq);
+    runtime.pendingPermissions.set(id, { msg, text });
+    const isDangerous = postCheck.action === "ask_dangerous";
+    const preview = proposed.length > 500 ? `${proposed.slice(0, 500)}...` : proposed;
+    const promptMsg = isDangerous
+      ? `⚠️ Advanced/destructive command detected (${postCheck.matched}).\n\nI will run:\n${preview}\n\nDo you approve?`
+      : `I will run:\n${preview}\n\nDo you approve?`;
+
+    const buttons = isDangerous
+      ? [
+          [
+            { text: "Allow Once", callback_data: `cmd_perm:${id}:once` },
+            { text: "Deny", callback_data: `cmd_perm:${id}:deny` },
+          ],
+        ]
+      : [
+          [
+            { text: "Allow Once", callback_data: `cmd_perm:${id}:once` },
+            { text: "Allow This Conversation", callback_data: `cmd_perm:${id}:conv` },
+          ],
+          [{ text: "Deny", callback_data: `cmd_perm:${id}:deny` }],
+        ];
+
+    await sendTelegramMessage(config, promptMsg, {
+      chatId,
+      signal: shutdownSignal,
+      replyMarkup: { inline_keyboard: buttons },
+    });
+    return;
+  }
+
+  startPromptTask({
+    config,
+    runtime,
+    state,
+    msg,
+    text,
+    autoApprove: perm.autoApprove,
+    shutdownSignal,
+  });
 }
 
 async function runDaemon() {
@@ -675,6 +880,7 @@ async function runDaemon() {
     workdir: config.ai.workdir,
     timeoutMs: config.ai.timeoutMs,
     sandboxMode: config.ai.sandboxMode,
+    conversationAllowed: false,
     extraArgs: config.ai.extraArgs,
     customCmd: config.ai.customCmd,
     activeTask: null,

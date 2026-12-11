@@ -265,6 +265,7 @@ export function buildProviderCommand({
   model = "",
   workdir = process.cwd(),
   sandboxMode = "default",
+  autoApprove = false,
   extraArgs = "",
   customCmd = "",
   prompt,
@@ -276,7 +277,9 @@ export function buildProviderCommand({
   switch (normalized) {
     case "antigravity": {
       const args = ["-p", prompt, "--output-format", "json"];
-      if (sandboxMode !== "none" && sandboxMode !== "off") {
+      if (autoApprove) {
+        args.push("--dangerously-skip-permissions");
+      } else if (sandboxMode !== "none" && sandboxMode !== "off") {
         args.push("--sandbox");
       }
       if (sessionId) {
@@ -394,6 +397,7 @@ export function invokeAi({
   workdir = process.cwd(),
   timeoutMs = 300_000,
   sandboxMode = "default",
+  autoApprove = false,
   extraArgs = "",
   customCmd = "",
   prompt,
@@ -406,6 +410,7 @@ export function invokeAi({
     model,
     workdir,
     sandboxMode,
+    autoApprove,
     extraArgs,
     customCmd,
     prompt,
