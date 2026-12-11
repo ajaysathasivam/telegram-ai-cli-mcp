@@ -377,6 +377,7 @@ export async function sendTelegramMessage(
     parseMode = undefined,
     formatMarkdown = false,
     disableNotification = undefined,
+    replyMarkup = undefined,
     signal = undefined,
   } = {}
 ) {
@@ -398,7 +399,9 @@ export async function sendTelegramMessage(
 
   const sentIds = [];
 
-  for (const entry of entries) {
+  for (let i = 0; i < entries.length; i += 1) {
+    const entry = entries[i];
+    const isLast = i === entries.length - 1;
     const payload = {
       chat_id: targetChatId,
       text: entry.text,
@@ -406,6 +409,9 @@ export async function sendTelegramMessage(
     if (entry.parseMode) payload.parse_mode = entry.parseMode;
     if (typeof disableNotification === "boolean") {
       payload.disable_notification = disableNotification;
+    }
+    if (isLast && replyMarkup) {
+      payload.reply_markup = replyMarkup;
     }
 
     try {
@@ -448,9 +454,39 @@ export async function sendTelegramMessage(
 }
 
 /**
- * Formats an incoming Telegram message object into a concise summary object.
+ * Acknowledges a Telegram inline-keyboard callback query.
+ */
+export async function answerCallbackQuery(
+  config,
+  callbackQueryId,
+  { text = undefined, showAlert = false, signal = undefined } = {}
+) {
+  const payload = { callback_query_id: callbackQueryId };
+  if (text) payload.text = text;
+  if (showAlert) payload.show_alert = true;
+  return telegramRequest(config, "answerCallbackQuery", payload, signal);
+}
+
+/**
+ * Formats an incoming Telegram message or callback_query into a concise summary object.
  */
 export function formatUpdateMessage(update) {
+  if (update.callback_query) {
+    const cb = update.callback_query;
+    return {
+      type: "callback_query",
+      update_id: update.update_id,
+      callback_query_id: cb.id,
+      message_id: cb.message?.message_id ?? null,
+      chat_id: String(cb.message?.chat?.id ?? cb.from?.id ?? ""),
+      from: cb.from?.username
+        ? `@${cb.from.username}`
+        : [cb.from?.first_name, cb.from?.last_name].filter(Boolean).join(" ") ||
+          "Unknown",
+      data: cb.data || "",
+    };
+  }
+
   const msg = update.message || update.edited_message;
   if (!msg) return null;
 
@@ -481,7 +517,7 @@ export function createUpdatePoller(config, initialOffset = 0) {
       const payload = {
         limit,
         timeout,
-        allowed_updates: ["message", "edited_message"],
+        allowed_updates: ["message", "edited_message", "callback_query"],
       };
       if (nextOffset > 0) {
         payload.offset = nextOffset;

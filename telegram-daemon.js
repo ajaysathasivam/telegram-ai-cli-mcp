@@ -10,6 +10,7 @@ import {
   normalizeProviderName,
 } from "./ai-providers.js";
 import {
+  answerCallbackQuery,
   assertConfigured,
   createUpdatePoller,
   loadTelegramConfig,
@@ -77,15 +78,21 @@ function loadState(filePath, defaultProvider, defaultWorkdir) {
       }
     }
 
+    const workspacePermissions =
+      parsed?.workspacePermissions && typeof parsed.workspacePermissions === "object"
+        ? { ...parsed.workspacePermissions }
+        : {};
+
     return {
       nextOffset:
         Number.isInteger(parsed?.nextOffset) && parsed.nextOffset > 0
           ? parsed.nextOffset
           : 0,
       sessions,
+      workspacePermissions,
     };
   } catch {
-    return { nextOffset: 0, sessions: {} };
+    return { nextOffset: 0, sessions: {}, workspacePermissions: {} };
   }
 }
 
@@ -312,6 +319,16 @@ async function handleCommand({ config, runtime, state, msg, text, signal }) {
         `Working directory set to: ${runtime.workdir}\nSession (${runtime.provider}): ${nextSession || "fresh"}`,
         { chatId, signal }
       );
+      if (!state.workspacePermissions?.[path.resolve(targetDir)]) {
+        await requestWorkspacePermission({
+          config,
+          runtime,
+          chatId,
+          workdir: targetDir,
+          pendingPrompt: null,
+          signal,
+        });
+      }
       return true;
     }
 
@@ -352,6 +369,144 @@ async function handleCommand({ config, runtime, state, msg, text, signal }) {
   }
 }
 
+function getEffectiveSandboxMode(runtime, state, workdir) {
+  const perm = state.workspacePermissions?.[path.resolve(workdir)];
+  if (perm === "rw") {
+    if (runtime.provider === "claude") return "acceptEdits";
+    if (runtime.provider === "codex") return "workspace-write";
+    return "none";
+  }
+  if (perm === "ro") {
+    if (runtime.provider === "codex") return "read-only";
+    return "default";
+  }
+  return runtime.sandboxMode;
+}
+
+async function requestWorkspacePermission({
+  config,
+  runtime,
+  chatId,
+  workdir,
+  pendingPrompt = null,
+  signal,
+}) {
+  const resolved = path.resolve(workdir);
+  const id = String(++runtime.permissionSeq);
+  runtime.pendingPermissions.set(id, { workdir: resolved, pendingPrompt });
+
+  await sendTelegramMessage(
+    config,
+    `Workspace permission required for:\n${resolved}\n\nAllow ${runtime.provider} to read and write files in this workspace?`,
+    {
+      chatId,
+      signal,
+      replyMarkup: {
+        inline_keyboard: [
+          [
+            { text: "Allow Read/Write", callback_data: `ws_perm:${id}:rw` },
+            { text: "Read-Only (Sandbox)", callback_data: `ws_perm:${id}:ro` },
+          ],
+          [{ text: "Cancel", callback_data: `ws_perm:${id}:cancel` }],
+        ],
+      },
+    }
+  );
+}
+
+function startPromptTask({ config, runtime, state, msg, text, shutdownSignal }) {
+  const taskController = new AbortController();
+  const onShutdown = () => taskController.abort();
+  shutdownSignal.addEventListener("abort", onShutdown, { once: true });
+
+  runtime.activeTask = {
+    controller: taskController,
+    provider: runtime.provider,
+    workdir: runtime.workdir,
+    messageId: msg.message_id,
+    cancelledByUser: false,
+  };
+
+  void runPromptTask({
+    config,
+    runtime,
+    state,
+    msg,
+    text,
+    taskController,
+    shutdownSignal,
+  }).finally(() => {
+    shutdownSignal.removeEventListener("abort", onShutdown);
+  });
+}
+
+async function handleCallbackQuery({ config, runtime, state, msg, shutdownSignal }) {
+  const chatId = msg.chat_id || config.authorizedChatId;
+  const match = /^ws_perm:([^:]+):(rw|ro|cancel)$/.exec(msg.data || "");
+  if (!match) {
+    await answerCallbackQuery(config, msg.callback_query_id, {
+      signal: shutdownSignal,
+    }).catch(() => {});
+    return;
+  }
+
+  const [, id, action] = match;
+  const pending = runtime.pendingPermissions.get(id);
+  runtime.pendingPermissions.delete(id);
+
+  if (!pending) {
+    await answerCallbackQuery(config, msg.callback_query_id, {
+      text: "This permission request has expired.",
+      signal: shutdownSignal,
+    }).catch(() => {});
+    return;
+  }
+
+  if (action === "cancel") {
+    await answerCallbackQuery(config, msg.callback_query_id, {
+      text: "Cancelled",
+      signal: shutdownSignal,
+    }).catch(() => {});
+    await sendTelegramMessage(config, `Cancelled workspace access for ${pending.workdir}.`, {
+      chatId,
+      signal: shutdownSignal,
+    }).catch(() => {});
+    return;
+  }
+
+  state.workspacePermissions[pending.workdir] = action;
+  saveState(STATE_FILE, state);
+
+  const label = action === "rw" ? "Read/Write allowed" : "Read-Only (Sandbox)";
+  await answerCallbackQuery(config, msg.callback_query_id, {
+    text: label,
+    signal: shutdownSignal,
+  }).catch(() => {});
+  await sendTelegramMessage(config, `${label} for:\n${pending.workdir}`, {
+    chatId,
+    signal: shutdownSignal,
+  }).catch(() => {});
+
+  if (pending.pendingPrompt) {
+    if (runtime.activeTask) {
+      await sendTelegramMessage(
+        config,
+        `Busy running ${runtime.activeTask.provider} (message ${runtime.activeTask.messageId}). Send /stop to cancel it first.`,
+        { chatId, signal: shutdownSignal }
+      ).catch(() => {});
+      return;
+    }
+    startPromptTask({
+      config,
+      runtime,
+      state,
+      msg: pending.pendingPrompt.msg,
+      text: pending.pendingPrompt.text,
+      shutdownSignal,
+    });
+  }
+}
+
 async function runPromptTask({
   config,
   runtime,
@@ -378,7 +533,7 @@ async function runPromptTask({
         model: runtime.model,
         workdir,
         timeoutMs: runtime.timeoutMs,
-        sandboxMode: runtime.sandboxMode,
+        sandboxMode: getEffectiveSandboxMode(runtime, state, workdir),
         extraArgs: runtime.extraArgs,
         customCmd: runtime.customCmd,
         prompt: buildBridgePrompt(text, isNew),
@@ -402,7 +557,7 @@ async function runPromptTask({
         model: runtime.model,
         workdir,
         timeoutMs: runtime.timeoutMs,
-        sandboxMode: runtime.sandboxMode,
+        sandboxMode: getEffectiveSandboxMode(runtime, state, workdir),
         extraArgs: runtime.extraArgs,
         customCmd: runtime.customCmd,
         prompt: buildBridgePrompt(text, true),
@@ -457,6 +612,11 @@ async function runPromptTask({
 }
 
 async function handleIncomingMessage({ config, runtime, state, msg, shutdownSignal }) {
+  if (msg.type === "callback_query") {
+    await handleCallbackQuery({ config, runtime, state, msg, shutdownSignal });
+    return;
+  }
+
   const text = (msg.text || "").trim();
   if (!text) return;
   const chatId = msg.chat_id || config.authorizedChatId;
@@ -488,29 +648,19 @@ async function handleIncomingMessage({ config, runtime, state, msg, shutdownSign
     return;
   }
 
-  const taskController = new AbortController();
-  const onShutdown = () => taskController.abort();
-  shutdownSignal.addEventListener("abort", onShutdown, { once: true });
+  if (!state.workspacePermissions?.[path.resolve(runtime.workdir)]) {
+    await requestWorkspacePermission({
+      config,
+      runtime,
+      chatId,
+      workdir: runtime.workdir,
+      pendingPrompt: { msg, text },
+      signal: shutdownSignal,
+    });
+    return;
+  }
 
-  runtime.activeTask = {
-    controller: taskController,
-    provider: runtime.provider,
-    workdir: runtime.workdir,
-    messageId: msg.message_id,
-    cancelledByUser: false,
-  };
-
-  void runPromptTask({
-    config,
-    runtime,
-    state,
-    msg,
-    text,
-    taskController,
-    shutdownSignal,
-  }).finally(() => {
-    shutdownSignal.removeEventListener("abort", onShutdown);
-  });
+  startPromptTask({ config, runtime, state, msg, text, shutdownSignal });
 }
 
 async function runDaemon() {
@@ -528,6 +678,8 @@ async function runDaemon() {
     extraArgs: config.ai.extraArgs,
     customCmd: config.ai.customCmd,
     activeTask: null,
+    permissionSeq: 0,
+    pendingPermissions: new Map(),
   };
 
   const state = loadState(STATE_FILE, runtime.provider, runtime.workdir);
